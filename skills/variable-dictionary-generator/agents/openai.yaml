@@ -1,0 +1,4 @@
+interface:
+  display_name: "Variable Dictionary Generator"
+  short_description: "Generate Chinese variable dictionary and lineage summaries"
+  default_prompt: "Use $variable-dictionary-generator to generate Chinese lineage summaries for derived variables."
