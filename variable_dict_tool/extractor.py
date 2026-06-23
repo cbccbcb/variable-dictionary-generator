@@ -144,6 +144,47 @@ INPUT_FIELD_CANDIDATES = [
     "product_type",
 ]
 
+TXN_CATE_PREPARED_INPUT_FIELDS = [
+    "user_id",
+    "sample_datetime",
+    "flowTime",
+    "account_type",
+    "bank_account_id",
+    "amount",
+    "dr_cr",
+    "category",
+    "transaction_date",
+    "trac_days",
+]
+
+TXN_CATE_L0_INPUT_FIELDS = [
+    "user_id",
+    "sample_datetime",
+    "account_type",
+    "amount",
+    "dr_cr",
+    "category",
+    "transaction_date",
+    "trac_days",
+]
+
+TXN_CATE_L34_INPUT_FIELDS = [
+    "user_id",
+    "sample_datetime",
+    "account_type",
+    "bank_account_id",
+    "amount",
+    "dr_cr",
+    "category",
+    "transaction_date",
+    "trac_days",
+]
+
+TXN_CATE_ALLOWED_ACCOUNT_TYPES_FILTER = (
+    "account_type in ['transaction', 'investments', 'savings', 'trading', "
+    "'Unlabeled'] or account_type is blank"
+)
+
 
 @dataclass
 class SourceCandidate:
@@ -291,6 +332,7 @@ def extract_variable_facts(dict_csv_path: str | Path, code_path: str | Path) -> 
         }
         if code_file.stem == "txn_cate":
             row["source_function"] = _infer_txn_cate_source_function(feature)
+            row = _apply_txn_cate_domain_facts(row)
         elif code_file.stem == "txn_eod":
             row["source_function"] = _infer_txn_eod_source_function(feature)
         elif code_file.stem == "txn_lender":
@@ -853,6 +895,309 @@ def _infer_txn_cate_source_function(feature: str) -> str:
     ):
         return "post_derive"
     return "compute_bank_features"
+
+
+def _apply_txn_cate_domain_facts(row: dict[str, Any]) -> dict[str, Any]:
+    source_function = str(row.get("source_function") or "")
+    if source_function == "_agg_l0_vectorized":
+        return _apply_txn_cate_l0_facts(row)
+    if source_function == "_agg_l34":
+        return _apply_txn_cate_l34_facts(row)
+    if source_function == "post_derive":
+        return _apply_txn_cate_post_derive_facts(row)
+    if source_function == "compute_bank_features":
+        return _merge_row_facts(
+            row,
+            input_fields=TXN_CATE_PREPARED_INPUT_FIELDS,
+            filter_conditions=[TXN_CATE_ALLOWED_ACCOUNT_TYPES_FILTER],
+            groupby_keys=["user_id", "sample_datetime"],
+            aggregation_method=["orchestration"],
+            calculation_expression="compute_bank_features orchestrates _prepare, _agg_l0_vectorized, _agg_l34, and post_derive.",
+            depends_on_features=[],
+        )
+    return row
+
+
+def _apply_txn_cate_l0_facts(row: dict[str, Any]) -> dict[str, Any]:
+    feature = str(row.get("feature") or "")
+    statistic = str(row.get("metric_statistic") or "")
+    filters = [TXN_CATE_ALLOWED_ACCOUNT_TYPES_FILTER]
+    if row.get("has_time_window"):
+        filters.append(f"trac_days <= {row.get('time_window')}{row.get('time_window_unit')}")
+    if "_credit_" in feature or feature.endswith("_credit_cnt") or feature.endswith("_credit_amt"):
+        filters.append("dr_cr == 'credit'")
+    if "_debit_" in feature or feature.endswith("_debit_cnt") or feature.endswith("_debit_amt"):
+        filters.append("dr_cr == 'debit'")
+
+    groupby_keys = ["user_id", "sample_datetime"]
+    if str(row.get("metric_subject") or "") != "global":
+        groupby_keys.append("category")
+    if "_credit_" in feature or "_debit_" in feature:
+        groupby_keys.append("dr_cr")
+
+    aggregation_method = _txn_cate_l0_aggregation_methods(statistic, feature)
+    return _merge_row_facts(
+        row,
+        input_fields=TXN_CATE_L0_INPUT_FIELDS,
+        filter_conditions=filters,
+        groupby_keys=groupby_keys,
+        aggregation_method=aggregation_method,
+        calculation_expression=_txn_cate_l0_expression(row),
+        depends_on_features=[],
+        assignment_context="domain_rule:txn_cate._agg_l0_vectorized",
+    )
+
+
+def _apply_txn_cate_l34_facts(row: dict[str, Any]) -> dict[str, Any]:
+    feature = str(row.get("feature") or "")
+    filters = [TXN_CATE_ALLOWED_ACCOUNT_TYPES_FILTER]
+    if row.get("has_time_window"):
+        filters.append(f"trac_days <= {row.get('time_window')}{row.get('time_window_unit')}")
+    if "income_" in feature:
+        filters.append("category == 'Wages' for income periodicity calculations")
+    if "rent_after_wage" in feature:
+        filters.append("category in ['Wages', 'Rent'] for wage-to-rent lag calculations")
+
+    return _merge_row_facts(
+        row,
+        input_fields=TXN_CATE_L34_INPUT_FIELDS,
+        filter_conditions=filters,
+        groupby_keys=["user_id", "sample_datetime", "bank_account_id", "_txn_date"],
+        aggregation_method=_txn_cate_l34_aggregation_methods(feature),
+        calculation_expression=_txn_cate_l34_expression(row),
+        depends_on_features=[],
+        assignment_context="domain_rule:txn_cate._agg_l34",
+    )
+
+
+def _apply_txn_cate_post_derive_facts(row: dict[str, Any]) -> dict[str, Any]:
+    deps = _txn_cate_post_derive_dependencies(str(row.get("feature") or ""))
+    return _merge_row_facts(
+        row,
+        input_fields=deps,
+        filter_conditions=[],
+        groupby_keys=["user_id", "sample_datetime"],
+        aggregation_method=["safe_div", "arithmetic"],
+        calculation_expression=_txn_cate_post_derive_expression(row, deps),
+        depends_on_features=deps,
+        assignment_context="domain_rule:txn_cate.post_derive",
+    )
+
+
+def _merge_row_facts(
+    row: dict[str, Any],
+    *,
+    input_fields: list[str],
+    filter_conditions: list[str],
+    groupby_keys: list[str],
+    aggregation_method: list[str],
+    calculation_expression: str,
+    depends_on_features: list[str],
+    assignment_context: str | None = None,
+) -> dict[str, Any]:
+    row["input_fields"] = _json_list(list(input_fields))
+    row["filter_conditions"] = _json_list(list(filter_conditions))
+    row["groupby_keys"] = _json_list(list(groupby_keys))
+    row["aggregation_method"] = _json_list(list(aggregation_method))
+    row["depends_on_features"] = _json_list(list(depends_on_features))
+    if calculation_expression:
+        row["calculation_expression"] = calculation_expression
+    if assignment_context:
+        row["assignment_context"] = assignment_context
+    if row.get("match_status") in {"", "unmatched"}:
+        row["match_status"] = "matched"
+    return row
+
+
+def _txn_cate_l0_aggregation_methods(statistic: str, feature: str) -> list[str]:
+    if statistic in {"cnt", "count"}:
+        return ["size"] if "_credit_" not in feature and "_debit_" not in feature else ["size", "sum"]
+    if statistic in {"amt", "amount", "sum"}:
+        return ["sum"]
+    return ["size", "sum"]
+
+
+def _txn_cate_l0_expression(row: dict[str, Any]) -> str:
+    feature = str(row.get("feature") or "")
+    subject = str(row.get("metric_subject") or "global")
+    statistic = str(row.get("metric_statistic") or "")
+    subject_part = "all transactions" if subject == "global" else f"category == {subject}"
+    window_part = (
+        f" within trac_days <= {row.get('time_window')}{row.get('time_window_unit')}"
+        if row.get("has_time_window")
+        else ""
+    )
+    if statistic in {"cnt", "count"}:
+        direction = _txn_cate_direction_filter(feature)
+        return f"count rows for {subject_part}{direction}{window_part}"
+    if statistic in {"amt", "amount", "sum"}:
+        direction = _txn_cate_direction_filter(feature)
+        amount_field = "_amt_debit_abs" if "_debit_" in feature else "_amt_total"
+        return f"sum {amount_field} for {subject_part}{direction}{window_part}"
+    return f"aggregate prepared transaction rows for {subject_part}{window_part}"
+
+
+def _txn_cate_direction_filter(feature: str) -> str:
+    if "_credit_" in feature or feature.endswith("_credit_cnt") or feature.endswith("_credit_amt"):
+        return " and dr_cr == 'credit'"
+    if "_debit_" in feature or feature.endswith("_debit_cnt") or feature.endswith("_debit_amt"):
+        return " and dr_cr == 'debit'"
+    return ""
+
+
+def _txn_cate_l34_aggregation_methods(feature: str) -> list[str]:
+    if "active_days" in feature:
+        return ["nunique"]
+    if "txn_freq_per_active_day" in feature:
+        return ["size", "nunique", "safe_div"]
+    if "weekend_share" in feature:
+        return ["mean", "safe_div"]
+    if "inter_txn_gap" in feature or "rent_after_wage_lag" in feature:
+        return ["diff", "percentile"]
+    if "income_dom_std" in feature or "income_gap_std" in feature:
+        return ["std", "average"]
+    if "income_gap_mean" in feature:
+        return ["diff", "mean", "average"]
+    if "streak_days" in feature:
+        return ["longest_streak"]
+    return ["groupby", "arithmetic"]
+
+
+def _txn_cate_l34_expression(row: dict[str, Any]) -> str:
+    feature = str(row.get("feature") or "")
+    window_part = (
+        f"trac_days <= {row.get('time_window')}{row.get('time_window_unit')}"
+        if row.get("has_time_window")
+        else "all prepared rows"
+    )
+    if "active_days" in feature:
+        return f"count distinct _txn_date values per user/sample over {window_part}"
+    if "txn_freq_per_active_day" in feature:
+        return f"divide transaction count by active day count over {window_part}"
+    if "weekend_share" in feature:
+        return f"calculate share of transactions where _txn_date weekday is Saturday or Sunday over {window_part}"
+    if "inter_txn_gap" in feature:
+        return f"sort account-level _txn_date values, diff adjacent dates, then take requested percentile over {window_part}"
+    if "income_dom_std" in feature:
+        return f"filter Wages transactions, compute day-of-month standard deviation over {window_part}"
+    if "income_gap_mean" in feature or "income_gap_std" in feature:
+        return f"filter Wages transactions, diff adjacent income dates, then aggregate gaps over {window_part}"
+    if "rent_after_wage_lag" in feature:
+        return f"compare Rent dates against prior Wages dates and take requested lag percentile over {window_part}"
+    if "pos_net_streak_days" in feature:
+        return f"calculate longest consecutive days with positive daily net amount over {window_part}"
+    if "neg_net_streak_days" in feature:
+        return f"calculate longest consecutive days with negative daily net amount over {window_part}"
+    return f"calculate transaction category behavior features over {window_part}"
+
+
+def _txn_cate_post_derive_dependencies(feature: str) -> list[str]:
+    window = _window_suffix(feature)
+    if not window:
+        return _txn_cate_momentum_dependencies(feature)
+
+    if "_global_income_share_" in feature:
+        return [
+            f"bank_txn_category_global_credit_amt_{window}",
+            f"bank_txn_category_global_amt_{window}",
+        ]
+    if "_global_debit_share_" in feature:
+        return [
+            f"bank_txn_category_global_debit_amt_{window}",
+            f"bank_txn_category_global_amt_{window}",
+        ]
+    if "_global_burn_rate_" in feature:
+        return [
+            f"bank_txn_category_global_debit_amt_{window}",
+            f"bank_txn_category_global_credit_amt_{window}",
+        ]
+    if "_global_saving_rate_" in feature:
+        return [
+            f"bank_txn_category_global_credit_amt_{window}",
+            f"bank_txn_category_global_debit_amt_{window}",
+        ]
+    if "_global_income_avg_ticket_" in feature:
+        return [
+            f"bank_txn_category_global_credit_amt_{window}",
+            f"bank_txn_category_global_credit_cnt_{window}",
+        ]
+    if "_global_expense_avg_ticket_" in feature:
+        return [
+            f"bank_txn_category_global_debit_amt_{window}",
+            f"bank_txn_category_global_debit_cnt_{window}",
+        ]
+
+    subject = _post_derive_subject_from_feature(feature)
+    if "_avg_ticket_" in feature and subject:
+        return [
+            f"bank_txn_category_{subject}_amt_{window}",
+            f"bank_txn_category_{subject}_cnt_{window}",
+        ]
+    if "_share_" in feature and subject:
+        if feature.startswith("bank_txn_category_cluster_"):
+            return [
+                f"bank_txn_category_*_amt_{window}",
+                f"bank_txn_category_global_amt_{window}",
+                f"bank_txn_category_global_credit_amt_{window}",
+                f"bank_txn_category_global_debit_amt_{window}",
+            ]
+        denom = "credit_amt" if subject == "wages" else "debit_amt"
+        return [
+            f"bank_txn_category_{subject}_amt_{window}",
+            f"bank_txn_category_global_{denom}_{window}",
+        ]
+    return []
+
+
+def _txn_cate_momentum_dependencies(feature: str) -> list[str]:
+    match = re.search(r"bank_txn_category_cluster_(.+)_share_delta_(\d+)v(\d+)$", feature)
+    if match:
+        subject, w1, w2 = match.groups()
+        return [
+            f"bank_txn_category_cluster_{subject}_share_{w1}d",
+            f"bank_txn_category_cluster_{subject}_share_{w2}d",
+        ]
+    match = re.search(r"bank_txn_category_cluster_(.+)_share_accel_(\d+)_(\d+)_(\d+)$", feature)
+    if match:
+        subject, w1, w2, w3 = match.groups()
+        return [
+            f"bank_txn_category_cluster_{subject}_share_{w1}d",
+            f"bank_txn_category_cluster_{subject}_share_{w2}d",
+            f"bank_txn_category_cluster_{subject}_share_{w3}d",
+        ]
+    return []
+
+
+def _txn_cate_post_derive_expression(row: dict[str, Any], deps: list[str]) -> str:
+    feature = str(row.get("feature") or "")
+    if "_share_delta_" in feature and len(deps) >= 2:
+        return f"{deps[0]} - {deps[1]}"
+    if "_share_accel_" in feature and len(deps) >= 3:
+        return f"({deps[0]} - {deps[1]}) - ({deps[1]} - {deps[2]})"
+    if "_avg_ticket_" in feature and len(deps) >= 2:
+        return f"safe_div({deps[0]}, max(1, {deps[1]}))"
+    if "_share_" in feature and len(deps) >= 2:
+        return f"safe_div({deps[0]}, denominator derived from {', '.join(deps[1:])})"
+    if "_burn_rate_" in feature and len(deps) >= 2:
+        return f"safe_div({deps[0]}, {deps[1]})"
+    if "_saving_rate_" in feature and len(deps) >= 2:
+        return f"safe_div({deps[0]} - {deps[1]}, max(1, {deps[0]}))"
+    return "post_derive calculates category ratios, tickets, momentum, or global structure from bank_txn_category_* base features."
+
+
+def _window_suffix(feature: str) -> str:
+    match = re.search(r"_(\d+[dm])$", feature)
+    return match.group(1) if match else ""
+
+
+def _post_derive_subject_from_feature(feature: str) -> str:
+    match = re.search(r"bank_txn_category_cluster_(.+?)_(?:share|avg_ticket)_\d+[dm]$", feature)
+    if match:
+        return f"cluster_{match.group(1)}"
+    match = re.search(r"bank_txn_category_(.+?)_(?:share|avg_ticket)_\d+[dm]$", feature)
+    if match:
+        return match.group(1)
+    return ""
 
 
 def _infer_txn_eod_source_function(feature: str) -> str:

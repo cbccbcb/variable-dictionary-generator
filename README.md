@@ -1,23 +1,22 @@
 # Variable Dictionary Generator
 
-Generate deterministic facts and Chinese lineage dictionaries for derived model variables.
+Generate deterministic facts for derived model variables, then use the bundled Codex skill to produce Chinese lineage dictionaries.
 
-This repository contains two layers:
+This repository contains two parts:
 
-- `variable_dict_tool`: a deterministic Python extractor for source facts.
-- `skills/variable-dictionary-generator`: a Codex skill that turns extracted facts into concise Chinese variable lineage output.
+- `variable_dict_tool`: deterministic fact extraction from dictionaries and Python derivation code.
+- `skills/variable-dictionary-generator`: the official Chinese lineage generation workflow.
 
 The intended workflow is:
 
 1. Provide a module-level variable dictionary CSV, such as `dict_income.csv`.
 2. Provide the corresponding Python derivation file, such as `code/txn_income_v1_1.py`.
-3. Extract factual lineage fields from source code.
-4. Use the skill prompt to generate a business-readable Chinese variable dictionary.
+3. Run the `variable-dictionary-generator` skill to create the final business-readable Chinese variable lineage dictionary.
 
 ## Repository Layout
 
 ```text
-variable_dict_extractor.py                  # Single-file CLI wrapper
+variable_dict_extractor.py                  # Fact extraction entry point used by the skill
 variable_dict_tool/                         # Importable Python package
   __init__.py
   __main__.py
@@ -27,7 +26,7 @@ skills/variable-dictionary-generator/       # Codex skill
   SKILL.md
   agents/openai.yaml
   references/llm_prompt.md
-  scripts/prepare_lineage_batches.py
+  scripts/prepare_lineage_batches.py         # Optional legacy/debug helper
 ```
 
 Local sample dictionaries and source files may live in `dict_*.csv` and `code/`, but they are not required for the package itself.
@@ -38,58 +37,29 @@ Local sample dictionaries and source files may live in `dict_*.csv` and `code/`,
 pip install pandas
 ```
 
-The extractor uses Python standard library AST parsing plus `pandas`.
+The extractor uses Python standard library AST parsing plus `pandas`. The project
+package does not call external LLM APIs.
 
 ## Extract Facts
 
-Use the single-file wrapper:
+Use the project entry point to generate deterministic facts:
 
 ```bash
-python3 variable_dict_extractor.py dict_income.csv code/txn_income_v1_1.py -o outputs/income_facts.csv
+python3 variable_dict_extractor.py dict_income.csv code/txn_income_v1_1.py -o outputs/debug/income_facts.csv
 ```
 
-Or use the package entry point:
+The facts CSV is a technical audit artifact consumed by the skill. It includes
+source module, source function, parsed metric information, input fields, filters,
+grouping, calculation expression, and match confidence.
 
-```bash
-python3 -m variable_dict_tool dict_income.csv code/txn_income_v1_1.py -o outputs/income_facts.csv
-```
+## Generate Chinese Lineage
 
-The facts CSV includes fields such as:
+Use the Codex skill `variable-dictionary-generator` for final Chinese lineage
+generation. The skill reads the facts CSV in chunks, uses the model in the skill
+workflow, and writes only the final CSV. It does not require `OPENAI_API_KEY`,
+`OPENAI_MODEL`, `OPENAI_BASE_URL`, or project-level LLM CLI flags.
 
-```text
-feature
-source_file
-source_module
-source_function
-metric_family
-metric_subject
-metric_statistic
-time_window
-time_window_unit
-has_time_window
-input_fields
-filter_conditions
-groupby_keys
-aggregation_method
-calculation_expression
-match_status
-match_confidence
-```
-
-## Prepare LLM Batches
-
-```bash
-python3 skills/variable-dictionary-generator/scripts/prepare_lineage_batches.py \
-  outputs/income_facts.csv \
-  --out-dir outputs/income_lineage_batches \
-  --batch-size 25
-```
-
-Then use `skills/variable-dictionary-generator/references/llm_prompt.md` for each JSONL batch.
-
-## Final Output Schema
-
-The final Chinese lineage table should be concise and contain:
+The final CSV contains:
 
 ```text
 feature
@@ -103,13 +73,16 @@ calculation_logic_cn
 lineage_summary_cn
 ```
 
-Raw technical fields such as `source_function`, `match_confidence`, and extraction details should stay in the facts CSV for audit, not in the final business-facing output.
+Recommended final path:
+
+```text
+outputs/final/income_lineage.csv
+```
 
 ## Design Principle
 
-Keep deterministic extraction and LLM explanation separate:
+Keep deterministic extraction and skill-based LLM presentation separate:
 
-- The Python package extracts facts from code and variable names.
-- The skill converts facts into stable Chinese descriptions.
-- The LLM should not invent fields that are not present in the extracted facts.
-
+- The package extracts facts from code and variable names.
+- The skill converts facts into stable, readable Chinese lineage descriptions.
+- Do not persist intermediate JSON or JSONL files unless the user explicitly asks for an audit artifact.

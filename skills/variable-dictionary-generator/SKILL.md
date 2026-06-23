@@ -9,31 +9,30 @@ description: Generate Chinese variable lineage dictionaries for derived model va
 
 Use this skill to produce a readable Chinese variable lineage table from a module-level variable dictionary and its corresponding Python derivation file.
 
+This skill, not the project CLI, owns the LLM step. The project code should only extract deterministic facts. Do not call external LLM APIs from the package CLI.
+
 1. Locate the project's fact extractor.
    - Prefer `variable_dict_extractor.py` in the current workspace.
    - If absent, ask for the extractor path or create facts by inspecting code manually.
 
-2. Run fact extraction first.
+2. Run fact extraction first. Prefer writing facts to a temporary or debug path; facts are an audit/debug artifact, not the final delivery.
 
 ```bash
-python3 variable_dict_extractor.py dict_income.csv code/txn_income_v1_1.py -o outputs/income_facts.csv
+python3 variable_dict_extractor.py dict_income.csv code/txn_income_v1_1.py -o /private/tmp/income_facts.csv
 ```
 
-3. Generate LLM-readable batches from the facts CSV.
+3. Generate the final Chinese lineage rows with Codex in the skill workflow.
+   - Read the facts CSV directly.
+   - Process rows in memory-sized chunks when the file is large.
+   - Do not write intermediate JSONL batch files.
+   - Do not call external OpenAI-compatible APIs from the project code.
 
-```bash
-python3 ~/.codex/skills/variable-dictionary-generator/scripts/prepare_lineage_batches.py \
-  outputs/income_facts.csv \
-  --out-dir outputs/income_lineage_batches \
-  --batch-size 25
-```
-
-4. For each JSONL batch, use the prompt in `references/llm_prompt.md`.
+4. For each in-memory chunk, use the prompt intent in `references/llm_prompt.md`.
    - The LLM must only use facts provided in the batch.
-   - The LLM must output strict JSONL, one JSON object per input row.
+   - The LLM must output one object per input row.
    - If evidence is insufficient, use conservative wording such as `根据现有事实无法完全确定` inside the relevant explanation field.
 
-5. Merge LLM JSONL outputs with the facts table into the final lineage table.
+5. Write only the final lineage table to the requested output path, usually under `outputs/final/`.
    - The final table should be concise. Keep only the columns the user wants.
    - Recommended columns:
      - `feature`
@@ -67,6 +66,8 @@ Do not let the LLM change factual fields such as `feature` or `source_function`.
 
 The final LLM lineage table should not include the raw `source_function` field. Keep `source_function` only in the facts CSV for technical audit.
 
+Do not persist intermediate JSON or JSONL files unless the user explicitly asks for an audit artifact.
+
 ## Quality Checks
 
 After generating the lineage table:
@@ -79,5 +80,5 @@ After generating the lineage table:
 ## Notes
 
 - Keep the Python extractor deterministic and separate from the LLM layer.
-- Prefer batches of 20-40 variables. Smaller batches improve explanation quality.
+- Prefer chunks of 20-40 variables when context allows. Smaller chunks improve explanation quality.
 - Do not ask the LLM to read the full source file unless a row is ambiguous after fact extraction.
